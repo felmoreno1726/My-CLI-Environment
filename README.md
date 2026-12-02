@@ -12,14 +12,21 @@ Move profile and configuration scripts to your home directory.
 `cp .bash_aliases ~`  
 `cp .vimrc ~`  
 
+`dus` lists visible files and folders in the current directory by size, largest first. If you have `eza` installed, `ls` uses it and `la` shows a detailed listing including hidden files.
 
 ### TMUX
-Clone TPM (Tmux Plugin Manager) for all of the juicy plugins.  
 
-` git clone https://github.com/tmux-plugins/tpm ~/.tmux/plugins/tpm `  
-Then copy configuration  
-`cp .tmux.conf ~`  
-And to reload configurations in a TMUX session use: ` Ctrl-B + I `
+Install tmux and its plugin manager. From the root of this repo on a new Mac, run
+
+```sh
+brew install tmux
+git clone https://github.com/tmux-plugins/tpm ~/.tmux/plugins/tpm
+cp macos/tmux.conf ~/.tmux.conf
+```
+
+Start tmux, press Ctrl+Space, release it, then press Shift+I to install the plugins. Press Ctrl+Space followed by `r` to reload the config. The Mac setup includes mouse support, copying to the system clipboard, and plugins for saving and restoring sessions.
+
+On Linux, use the same plugin manager and copy `.tmux.conf` to your home directory. The Linux prefix is Ctrl+B.
 
 ### VIM 
 Setup:  

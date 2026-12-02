@@ -19,6 +19,7 @@ alias la='ls -A'
 alias l='ls -F'
 alias lx='ls -X' #show file extensions
 alias ld='ls -F | grep "^d"' #only directories
+alias dus='du -hs ./* | sort -hr'
 
 # Add an "alert" alias for long running commands.  Use like so:
 # sleep 10; alert
@@ -57,6 +58,11 @@ if [ -x /usr/bin/dircolors ]; then
     alias grep='grep --color=auto'
     alias fgrep='fgrep --color=auto'
     alias egrep='egrep --color=auto'
+fi
+
+if command -v eza >/dev/null 2>&1; then
+    alias ls='eza'
+    alias la='eza --long --all --group'
 fi
 
 # overwrite some standard commands to make more user-friendly
