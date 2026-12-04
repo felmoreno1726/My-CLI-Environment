@@ -67,7 +67,7 @@ A chat started or resumed through `claude-task` runs under a parent process that
 - When the chat's own account passes 85% and again at 95% of any limit, the agent is told after its next tool call, with the account that has room.
 - The agent can run `claude-task handoff --note "what is done and what remains"`. When its turn ends, the parent stops Claude and continues the same conversation on the next work account, with the note as the first message. `--to` names the destination.
 
-If Claude reports a usage limit or a login failure in the middle of a turn, the parent does the same move without being asked, and the first message tells the agent the last step may not have finished. If no other work account has room, the chat stays where it is. Personal chats and publishing chats never move. A chat moves at most four times.
+If Claude reports a usage limit in the middle of a turn, the parent does the same move without being asked, and the first message tells the agent the last step may not have finished. On a login failure the parent first checks whether the chat's own account still signs in on this machine. If it does, the chat starts again on that account, once; this covers a chat whose copy of the login stopped working after the default login changed. Otherwise it moves like a usage limit. If no other work account has room, the chat stays where it is. Personal chats and publishing chats never move. A chat moves at most four times.
 
 What a move costs: commands the chat had running in the background are stopped. The new account cannot reuse the earlier reasoning, so its first reply rereads the whole conversation at full price. Use `delegate` to spend another account's allowance, and keep `handoff` for a chat that would otherwise stall.
 

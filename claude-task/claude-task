@@ -35,6 +35,10 @@ ARTIFACT_PUBLISHING_MODEL = "sonnet"
 DELEGATED_VARIABLE = "CLAUDE_TASK_DELEGATED"
 LIMIT_ERRORS = ("rate_limit", "billing_error")
 LOGIN_ERROR = "authentication_failed"
+LOGIN_FAILURE = "login"
+STOPPED_COMMANDS_NOTICE = "Background commands started before this were stopped."
+UNFINISHED_STEP_ADVICE = ("The last step may not have finished: check what completed, and answer the last user "
+                          f"message if it got no reply. {STOPPED_COMMANDS_NOTICE} Then continue the task.")
 
 
 def main():
@@ -538,11 +542,13 @@ def with_new_session(arguments, task):
 def run_chat(account, arguments, task):
     """Run an interactive chat under a parent that can move it to another account."""
     left_behind = set()
+    restarted = set()
     warned = set()
 
     def plan_move(request, launch):
         try:
-            return continuation_launch(request, launch, left_behind)
+            return (same_account_launch(request, launch, restarted)
+                    or continuation_launch(request, launch, left_behind))
         except (SystemExit, OSError, ValueError, KeyError, subprocess.SubprocessError):
             return None  # No other account can take the chat; it stays where it is.
 
@@ -572,6 +578,22 @@ def supervised_chat_hooks():
             "StopFailure": run(call("turn-failed")), "PostToolUse": run(pending_warning)}
 
 
+def same_account_launch(request, launch, restarted):
+    """After a login failure, start the chat again on its own account when that account still signs
+    in on this machine. Each profile keeps its own copy of a login, and a copy stops working once
+    another profile renews the same login."""
+    if request["reason"] != LOGIN_FAILURE or launch.account in restarted or not request.get("transcript_path"):
+        return None
+    restarted.add(launch.account)
+    account = read_accounts(json.loads(ACCOUNT_SETTINGS.read_text()))[launch.account]
+    if saved_login_problem(account) or workspace_login_problem(account):
+        return None
+    prompt = (f"This chat was started again on the {account['label']} account because its copy of the login "
+              f"had stopped working. {UNFINISHED_STEP_ADVICE}")
+    arguments = ["--resume", request["transcript_path"], "--fork-session", "--", prompt]
+    return chat_launch(account, with_new_session(arguments, launch.task), launch.task)
+
+
 def continuation_launch(request, launch, left_behind):
     if launch.task != REGULAR_WORK or not request.get("transcript_path"):
         return None
@@ -591,13 +613,11 @@ def continuation_launch(request, launch, left_behind):
 
 def continuation_prompt(request, source, destination):
     moved = f"This chat was moved from the {source} account to the {destination} account"
-    stopped = "Background commands started before the move were stopped."
     if request["reason"] == "handoff":
         note = f" Your note from before the move: {request['note']}" if request.get("note") else ""
-        return f"{moved} at your request.{note} {stopped} Continue the task."
-    cause = "its login failed" if request["reason"] == "login" else "it reached a usage limit"
-    return (f"{moved} because {cause} in the middle of a turn. The last step may not have finished: "
-            f"check what completed. {stopped} Then continue the task.")
+        return f"{moved} at your request.{note} {STOPPED_COMMANDS_NOTICE} Continue the task."
+    cause = "its login failed" if request["reason"] == LOGIN_FAILURE else "it reached a usage limit"
+    return f"{moved} because {cause} in the middle of a turn. {UNFINISHED_STEP_ADVICE}"
 
 
 def allowance_warning(launch, warned):
@@ -740,7 +760,7 @@ def failed_turn_move_reason(payload):
     message = (payload.get("last_assistant_message") or "").casefold()
     if error in LIMIT_ERRORS or ("limit" in message and "resets" in message):
         return "limit"
-    return "login" if error == LOGIN_ERROR else None
+    return LOGIN_FAILURE if error == LOGIN_ERROR else None
 
 
 def session_briefing():

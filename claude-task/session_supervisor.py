@@ -129,7 +129,7 @@ def _run_until_exit_or_move(launch, directory, plan_move, watch_allowance):
             next_launch = plan_move(request, launch)
             if next_launch is not None:
                 _stop(claude)
-                print(f"Moving this chat from {launch.account_name} to {next_launch.account_name}.", file=sys.stderr)
+                print(_announcement(launch, next_launch), file=sys.stderr)
                 return 0, next_launch
             _notify(f"claude-task could not move the chat off {launch.account_name}: no other account can take it.")
         if time.monotonic() >= next_watch:
@@ -137,6 +137,12 @@ def _run_until_exit_or_move(launch, directory, plan_move, watch_allowance):
             warning = watch_allowance(launch)
             if warning:
                 (directory / ALLOWANCE_WARNING).write_text(warning)
+
+
+def _announcement(launch, next_launch):
+    if next_launch.account == launch.account:
+        return f"Starting this chat again on {launch.account_name}."
+    return f"Moving this chat from {launch.account_name} to {next_launch.account_name}."
 
 
 def _stop(claude):
