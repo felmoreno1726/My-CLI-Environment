@@ -21,6 +21,10 @@ SUPERVISORS = Path.home() / ".local/share/claude-task/supervisors"
 SUPERVISOR_VARIABLE = "CLAUDE_TASK_SUPERVISOR"
 ACCOUNT_VARIABLE = "CLAUDE_TASK_ACCOUNT"
 MOVE_REQUEST = "move.json"
+SESSION_RECORD = "session.json"
+PARENT_PROCESS = "parent-process"
+TURN_RUNNING = "turn-running"
+PUSH = "push"
 ALLOWANCE_WARNING = "allowance-warning.txt"
 AWAITING_TURN_END = "awaiting turn end"
 READY = "ready"
@@ -31,6 +35,9 @@ MAXIMUM_MOVES = 4
 # Leave the alternate screen, show the cursor, and stop mouse and bracketed-paste reporting,
 # in case Claude was stopped before it could restore the terminal itself.
 RESTORE_TERMINAL = "\x1b[?1049l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[0m"
+STOPPED_COMMANDS_NOTICE = "Background commands started before this were stopped."
+UNFINISHED_STEP_ADVICE = ("The last step may not have finished: check what completed, and answer the last user "
+                          f"message if it got no reply. {STOPPED_COMMANDS_NOTICE} Then continue the task.")
 
 
 @dataclass(frozen=True)
@@ -47,6 +54,7 @@ def run_supervised(launch, plan_move, watch_allowance):
     warning for the agent, or None."""
     directory = SUPERVISORS / str(uuid4())
     directory.mkdir(mode=0o700, parents=True)
+    (directory / PARENT_PROCESS).write_text(str(os.getpid()))
     signal.signal(signal.SIGINT, lambda *_: None)  # Ctrl-C belongs to Claude, which shares this terminal.
     # The terminal app closes or hibernates a chat by signalling the whole process group: Claude
     # gets the same signal, so this parent only has to leave and remove its directory.
@@ -83,8 +91,40 @@ def request_move(reason, note="", destination=None, turn_has_ended=False, sessio
     return True
 
 
+def request_push(directory, state):
+    """Ask the parent that keeps `directory` to move its chat to the other machine."""
+    _write_json(directory / MOVE_REQUEST, {"state": state, "reason": PUSH, **_read_json(directory / SESSION_RECORD)})
+
+
+def remember_session(session):
+    """Called when Claude starts or changes session: says which chat this parent is running."""
+    directory = supervisor_directory()
+    if directory is not None:
+        _write_json(directory / SESSION_RECORD, session)
+
+
+def running_chat_directory(session_id):
+    """The directory of the live parent that runs this chat on this machine, or None."""
+    for record in SUPERVISORS.glob(f"*/{SESSION_RECORD}"):
+        session = _read_json(record) or {}
+        if session.get("session_id") == session_id and _parent_is_alive(record.parent):
+            return record.parent
+    return None
+
+
+def turn_is_running(directory):
+    return (directory / TURN_RUNNING).exists()
+
+
+def forget_running_turn():
+    directory = supervisor_directory()
+    if directory is not None:
+        (directory / TURN_RUNNING).unlink(missing_ok=True)
+
+
 def mark_turn_ended(session):
     """Called when a turn ends: a move the agent asked for can now go ahead."""
+    forget_running_turn()
     directory = supervisor_directory()
     if directory is None:
         return
@@ -139,6 +179,16 @@ def _run_until_exit_or_move(launch, directory, plan_move, watch_allowance):
                 (directory / ALLOWANCE_WARNING).write_text(warning)
 
 
+def _parent_is_alive(directory):
+    try:
+        os.kill(int((directory / PARENT_PROCESS).read_text()), 0)
+    except (FileNotFoundError, ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
 def _announcement(launch, next_launch):
     if next_launch.account == launch.account:
         return f"Starting this chat again on {launch.account_name}."
@@ -146,18 +196,18 @@ def _announcement(launch, next_launch):
 
 
 def _stop(claude):
-    processes = [*_descendants(claude.pid), claude.pid]
+    processes = [*descendants(claude.pid), claude.pid]
     _signal_each(processes, signal.SIGTERM)
     try:
         claude.wait(timeout=STOP_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
         _signal_each(processes, signal.SIGKILL)
         claude.wait()
-    _signal_each(_descendants_still_running(processes), signal.SIGKILL)
+    _signal_each(still_running(processes), signal.SIGKILL)
     _restore_terminal()
 
 
-def _descendants(root):
+def descendants(root):
     listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
     children = {}
     for line in listing.splitlines():
@@ -172,7 +222,7 @@ def _descendants(root):
     return found
 
 
-def _descendants_still_running(processes):
+def still_running(processes):
     running = set(map(int, subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split()))
     return [process for process in processes if process in running and process != os.getpid()]
 

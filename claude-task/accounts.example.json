@@ -9,5 +9,7 @@
   "publishing_reserve_percent": 10,
   "preferred_usage_ceiling_percent": 90,
   "work_quota_model": "Fable",
-  "antigravity_takes_work": false
+  "antigravity_takes_work": false,
+  "remote_host": "replace-with-ssh-name-or-remove",
+  "shared_paths": []
 }

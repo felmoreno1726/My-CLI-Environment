@@ -14,11 +14,15 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from allowance_ledger import ANTIGRAVITY, CODEX, account_name, read_ledger, render_ledger, work_standing
+from chat_moves import AWAY_CHATS, OtherMachine, away_chat_name, choose_chat, open_chat_on, pull_chat, push_chat
+from move_steps import MOVE_STEPS, remember_moved_chat_session
 from saved_chats import (DEFAULT_PROFILE, account_profiles_directory, choose_row, clean_label, is_session_id,
                          pick_chat, read_chat, transcript_paths)
-from session_supervisor import (ALLOWANCE_WARNING, SUPERVISOR_VARIABLE, WATCH_INTERVAL_SECONDS, Launch,
-                                current_account, mark_turn_ended, request_move, run_supervised,
-                                supervisor_directory, take_allowance_warning)
+from session_supervisor import (ALLOWANCE_WARNING, AWAITING_TURN_END, PUSH, READY, STOPPED_COMMANDS_NOTICE,
+                                SUPERVISOR_VARIABLE, TURN_RUNNING, UNFINISHED_STEP_ADVICE, WATCH_INTERVAL_SECONDS,
+                                Launch, current_account, forget_running_turn, mark_turn_ended, remember_session,
+                                request_move, request_push, run_supervised, running_chat_directory,
+                                supervisor_directory, take_allowance_warning, turn_is_running)
 
 
 ACCOUNT_SETTINGS = Path.home() / ".config/claude-task/accounts.json"
@@ -36,9 +40,7 @@ DELEGATED_VARIABLE = "CLAUDE_TASK_DELEGATED"
 LIMIT_ERRORS = ("rate_limit", "billing_error")
 LOGIN_ERROR = "authentication_failed"
 LOGIN_FAILURE = "login"
-STOPPED_COMMANDS_NOTICE = "Background commands started before this were stopped."
-UNFINISHED_STEP_ADVICE = ("The last step may not have finished: check what completed, and answer the last user "
-                          f"message if it got no reply. {STOPPED_COMMANDS_NOTICE} Then continue the task.")
+MOVABLE_TASKS = (REGULAR_WORK, "personal")
 
 
 def main():
@@ -63,10 +65,22 @@ def main():
     if sys.argv[1:2] == ["handoff"]:
         hand_off_chat(sys.argv[2:])
         return
+    if sys.argv[1:2] == ["push"]:
+        push_session(sys.argv[2:])
+        return
+    if sys.argv[1:2] == ["pull"]:
+        pull_session(sys.argv[2:])
+        return
+    if sys.argv[1:2] == ["remote"]:
+        open_remote_session(sys.argv[2:])
+        return
+    if sys.argv[1:2] == ["move-step"]:
+        print(json.dumps(MOVE_STEPS[sys.argv[2]](**json.load(sys.stdin))))
+        return
     if sys.argv[1:2] == ["hook"]:
         run_hook(sys.argv[2])
         return
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Other commands: 'claude-task budget' shows every account's allowance; 'claude-task resume' finds a saved chat across all local profiles; 'claude-task switch --help' picks another account; 'claude-task delegate --help' runs a helper on another account; 'claude-task handoff --help' moves the running chat.")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Other commands: 'claude-task budget' shows every account's allowance; 'claude-task resume' finds a saved chat across all local profiles; 'claude-task switch --help' picks another account; 'claude-task delegate --help' runs a helper on another account; 'claude-task handoff --help' moves the running chat; 'claude-task push --help' and 'claude-task pull --help' move a chat to and from another machine.")
     parser.add_argument("--show-account", action="store_true", help="show the choice without starting Claude")
     parser.add_argument("task", nargs="?", default=REGULAR_WORK,
                         choices=(REGULAR_WORK, "personal", "artifact", "logs", "attach", "doctor"))
@@ -132,6 +146,7 @@ def resume_session(arguments):
     parser.add_argument("--cwd", type=Path, help="project folder to use if the original moved")
     parser.add_argument("--after-auth-error", action="store_true",
                         help="recover after Claude rejects the saved chat's login; skip that workspace this time")
+    parser.add_argument("--message", help="first message to send in the resumed chat")
     purpose = parser.add_mutually_exclusive_group()
     purpose.add_argument("--work", dest="task", action="store_const", const=REGULAR_WORK,
                          help="remember this as a work chat and choose an account by quota")
@@ -150,6 +165,7 @@ def resume_session(arguments):
             raise SystemExit("This saved session has no conversation messages.")
     else:
         chat = pick_chat(args.session or "")
+    refuse_away_chat(chat.path.stem)
     if args.cwd:
         os.chdir(args.cwd.expanduser())
     else:
@@ -161,11 +177,21 @@ def resume_session(arguments):
     task = saved_chat_purpose(chat, settings, args.task)
     account = select_task_account(task, settings, chat.organization if args.after_auth_error else None)
     remember_session_task(chat.path.stem, task)
+    opening = ["--", args.message] if args.message else []
     if owns_chat_file(account, chat):
         print(f"Resuming on {account['label']}.", file=sys.stderr)
-        run_chat(account, ["--resume", str(chat.path)], task)
+        run_chat(account, ["--resume", str(chat.path), *opening], task)
     else:
-        fork_chat(account, chat.path, task)
+        fork_chat(account, chat.path, task, opening)
+
+
+def refuse_away_chat(session_id):
+    name = away_chat_name(session_id)
+    if name:
+        host = remote_host(json.loads(ACCOUNT_SETTINGS.read_text()))
+        raise SystemExit(f"This chat was moved to {host} and may be running there. Open it with 'claude-task remote "
+                         f"{name}' or bring it back with 'claude-task pull {name}'. If that machine is gone for good, "
+                         f"delete {AWAY_CHATS / session_id} and resume again.")
 
 
 def saved_chat_purpose(chat, settings, requested):
@@ -212,6 +238,9 @@ def restore_session(claude_arguments):
     """Bring back a chat whose terminal closed, on the account that holds it. The terminal app
     (cmux) runs this in place of Claude, with the arguments it would have given Claude."""
     terminal_app_environment = dict(os.environ)
+    away = restored_away_chat(claude_arguments)
+    if away:
+        open_chat_on(remote_host(json.loads(ACCOUNT_SETTINGS.read_text())), away)
     try:
         account, task = restored_chat_account(claude_arguments)
     except (SystemExit, OSError, ValueError, KeyError, subprocess.SubprocessError) as problem:
@@ -237,6 +266,13 @@ def restored_chat_account(claude_arguments):
     if account is None:
         raise SystemExit(f"No configured account runs in {profile} now.")
     return account, task
+
+
+def restored_away_chat(claude_arguments):
+    try:
+        return away_chat_name(resumed_session_id(claude_arguments))
+    except SystemExit:
+        return None
 
 
 def resumed_session_id(claude_arguments):
@@ -303,9 +339,10 @@ def switch_session(arguments):
     fork_chat(account, transcript, recorded_session_task(transcript.stem))
 
 
-def fork_chat(account, transcript, task):
+def fork_chat(account, transcript, task, opening=()):
     print(f"Continuing the selected chat on {account['label']} with a new session ID.", file=sys.stderr)
-    run_chat(account, with_new_session(["--resume", str(transcript), "--fork-session"], task), task or REGULAR_WORK)
+    arguments = ["--resume", str(transcript), "--fork-session", *opening]
+    run_chat(account, with_new_session(arguments, task), task or REGULAR_WORK)
 
 
 def find_transcript(source):
@@ -547,6 +584,8 @@ def run_chat(account, arguments, task):
 
     def plan_move(request, launch):
         try:
+            if request["reason"] == PUSH:
+                return push_launch(request, launch)
             return (same_account_launch(request, launch, restarted)
                     or continuation_launch(request, launch, left_behind))
         except (SystemExit, OSError, ValueError, KeyError, subprocess.SubprocessError):
@@ -574,8 +613,10 @@ def supervised_chat_hooks():
         return [{"hooks": [{"type": "command", "command": command}]}]
 
     pending_warning = f'[ ! -f "${SUPERVISOR_VARIABLE}/{ALLOWANCE_WARNING}" ] || {call("allowance-warning")}'
-    return {"SessionStart": run(call("session-start")), "Stop": run(call("turn-ended")),
-            "StopFailure": run(call("turn-failed")), "PostToolUse": run(pending_warning)}
+    turn_started = f': > "${SUPERVISOR_VARIABLE}/{TURN_RUNNING}"'
+    return {"SessionStart": run(call("session-start")), "UserPromptSubmit": run(turn_started),
+            "Stop": run(call("turn-ended")), "StopFailure": run(call("turn-failed")),
+            "PostToolUse": run(pending_warning)}
 
 
 def same_account_launch(request, launch, restarted):
@@ -623,7 +664,9 @@ def continuation_prompt(request, source, destination):
 def allowance_warning(launch, warned):
     settings = json.loads(ACCOUNT_SETTINGS.read_text())
     ledger = read_ledger(settings, WATCH_INTERVAL_SECONDS / 2)
-    allowance = next(entry for entry in ledger["allowances"] if entry["key"] == launch.account)
+    allowance = next((entry for entry in ledger["allowances"] if entry["key"] == launch.account), None)
+    if allowance is None:
+        return None  # The parent is showing a chat that runs on another machine.
     fullest = max(allowance["quotas"], key=lambda quota: quota["used_percent"], default=None)
     level = next((percent for percent in ALLOWANCE_WARNING_PERCENTS
                   if fullest and fullest["used_percent"] >= percent), None)
@@ -736,14 +779,108 @@ def hand_off_chat(arguments):
           "this chat: it continues there with your note. Background commands will be stopped.")
 
 
+def push_session(arguments):
+    parser = argparse.ArgumentParser(
+        prog="claude-task push",
+        description="Move a chat, with the files it touched, to the other machine and keep it running there. "
+                    "Inside a chat, moves that chat when its turn ends.")
+    parser.add_argument("session", nargs="?", help="session ID or .jsonl path; default is this chat, or a picker")
+    parser.add_argument("--now", action="store_true", help="interrupt a running turn instead of waiting for its end")
+    args = parser.parse_args(arguments)
+    settings = json.loads(ACCOUNT_SETTINGS.read_text())
+    host = remote_host(settings)
+    own_session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    source = args.session or own_session
+    chat = read_chat(find_transcript(source)) if source else pick_chat()
+    if chat is None:
+        raise SystemExit("This chat has no conversation messages yet, so there is nothing to move.")
+    parent = running_chat_directory(chat.path.stem)
+    if parent and (own_session or parent != supervisor_directory()):
+        OtherMachine(host)  # Fails here, while the chat still runs, when the other machine cannot take it.
+        waits = turn_is_running(parent) and not args.now
+        request_push(parent, AWAITING_TURN_END if waits else READY)
+        print(f"The chat moves to {host} {'when its turn ends' if waits else 'now'}, in its own terminal. "
+              + ("End your turn and start no more work in this chat. " if waits else "")
+              + "Background commands will be stopped.")
+        return
+    if chat.path.stem == own_session:
+        raise SystemExit("This chat has no claude-task parent that can move it: it was started with plain claude, or "
+                         "before claude-task could push. Exit it, then run in Terminal: "
+                         + shlex.join(["claude-task", "push", str(chat.path)]))
+    task = recorded_session_task(chat.path.stem)
+    if task not in MOVABLE_TASKS:
+        raise SystemExit("Only chats labelled work or personal move between machines. Label this one by resuming "
+                         "it once with 'claude-task resume --work' or '--personal'.")
+    try:
+        name = push_chat(OtherMachine(host), chat, task, settings.get("shared_paths", []))
+    except SystemExit as problem:
+        retry = shlex.join(["claude-task", "push", str(chat.path)])
+        raise SystemExit(f"{problem}\nThe chat did not start on {host}. Continue it here with 'claude-task resume "
+                         f"{chat.path.stem}', or repeat the move with: {retry}") from None
+    print(f"The chat runs on {host} as {name}. Detach with Ctrl-b d and it keeps working there. Open it again "
+          f"with 'claude-task remote {name}'; bring it back with 'claude-task pull {name}'.", file=sys.stderr)
+    if sys.stdin.isatty() and not own_session:
+        open_chat_on(host, name)
+
+
+def push_launch(request, launch):
+    """What the parent runs in the chat's terminal once Claude has stopped: the move itself, which
+    ends by showing the chat on the other machine."""
+    host = remote_host(json.loads(ACCOUNT_SETTINGS.read_text()))
+    return Launch([str(Path(__file__).resolve()), "push", request["transcript_path"]], host, host, launch.task)
+
+
+def pull_session(arguments):
+    parser = argparse.ArgumentParser(
+        prog="claude-task pull",
+        description="Stop a chat on the other machine and continue it here, with the files it touched there.")
+    parser.add_argument("name", nargs="?", help="the chat's name from 'claude-task remote --list'")
+    args = parser.parse_args(arguments)
+    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        raise SystemExit("Run claude-task pull in Terminal, outside a chat: it ends by opening the pulled chat.")
+    settings = json.loads(ACCOUNT_SETTINGS.read_text())
+    other = OtherMachine(remote_host(settings))
+    name = choose_chat(other.run_step("list_chats")["chats"], args.name, "Pull chat")
+    conversation, task, message = pull_chat(other, name, settings.get("shared_paths", []))
+    directory = read_chat(conversation).directory
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    launcher = str(Path(__file__).resolve())
+    os.execv(launcher, [launcher, "resume", str(conversation), "--cwd", directory, f"--{task}", "--message", message])
+
+
+def open_remote_session(arguments):
+    parser = argparse.ArgumentParser(prog="claude-task remote",
+                                     description="Open a chat that runs on the other machine in this terminal.")
+    parser.add_argument("name", nargs="?", help="the chat's name; omit to choose")
+    parser.add_argument("--list", action="store_true", help="list the chats there without opening one")
+    args = parser.parse_args(arguments)
+    other = OtherMachine(remote_host(json.loads(ACCOUNT_SETTINGS.read_text())))
+    chats = other.run_step("list_chats")["chats"]
+    if args.list:
+        for chat in chats:
+            state = "running" if chat["is_running"] else "stopped"
+            print(f"{chat['name']}   {state}   {chat['title'] or '(untitled)'}   {chat['directory']}")
+        return
+    open_chat_on(other.host, choose_chat([chat for chat in chats if chat["is_running"]], args.name, "Open chat"))
+
+
+def remote_host(settings):
+    if not settings.get("remote_host"):
+        raise SystemExit(f'Set "remote_host" in {ACCOUNT_SETTINGS} to the ssh name of your other machine.')
+    return settings["remote_host"]
+
+
 def run_hook(event):
     payload = json.load(sys.stdin)
     session = {"session_id": payload.get("session_id"), "transcript_path": payload.get("transcript_path")}
     if event == "session-start":
+        remember_session(session)
+        remember_moved_chat_session(session)
         print(session_briefing())
     elif event == "turn-ended":
         mark_turn_ended(session)
     elif event == "turn-failed":
+        forget_running_turn()
         reason = failed_turn_move_reason(payload)
         if reason:
             request_move(reason, turn_has_ended=True, session=session)

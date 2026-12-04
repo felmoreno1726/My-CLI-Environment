@@ -38,6 +38,8 @@ Optional: on macOS, install the CodexBar command-line tool to include Codex and 
 | `preferred_usage_ceiling_percent` | Work prefers accounts below this usage. |
 | `work_quota_model` | Check this model's separate allowance when choosing a work account, for example `"Fable"`. Remove it to use the overall weekly allowance. |
 | `antigravity_takes_work` | Whether work may be delegated to Antigravity. When false, Antigravity takes personal tasks only. |
+| `remote_host` | The ssh name of your other machine, for `claude-task push` and `claude-task pull`. Set it on the machine you sit at; leave it out on the other one. |
+| `shared_paths` | Files and folders, relative to the home folder, that are copied with every move between machines, for example your agent instructions and memory. |
 
 ## Start a task
 
@@ -74,6 +76,34 @@ What a move costs: commands the chat had running in the background are stopped. 
 The first time an account opens a folder, Claude asks whether to trust it, and a move into that account waits at that question. Opening the folder once with each account avoids this.
 
 A chat started with plain `claude` has no parent process. It gets none of the above; `claude-task switch` and `claude-task resume` still work for it.
+
+## Move a chat to another machine and back
+
+Use this for long work that must go on while your laptop is closed or offline. `claude-task push` moves a chat to the machine named in `remote_host` and keeps it running there. `claude-task pull` brings it back when you want your local files and hardware again. Only one copy of a chat is live at a time.
+
+Set the other machine up once, as under "Set up a new machine", and install `tmux` there. It needs its own sign-in for each account, the same `accounts.json` without `remote_host`, and `claude-task` in `~/.local/bin`. This machine must reach it with `ssh HOST` without a password prompt. The other machine never connects back, so every move is started from this one.
+
+| Command | What it does |
+|---|---|
+| `claude-task push` | Inside a chat started through `claude-task`: the chat moves when its turn ends, and its terminal then shows it running on the other machine. `--now` interrupts the turn. |
+| `claude-task push SESSION_ID` | In Terminal: moves a chat that is closed, or asks the terminal that is running it to move it. With no ID it opens the chat picker. |
+| `claude-task remote` | Opens a chat that runs on the other machine. `--list` shows the chats there. Detach with Ctrl-b d. |
+| `claude-task pull` | Stops a chat on the other machine and continues it here. Takes the chat's name from `claude-task remote --list`, or asks. |
+
+What moves with the chat:
+
+- The conversation, with the home folder in its paths rewritten for the destination. A chat keeps the same folder relative to the home folder on both machines.
+- Every git work tree the chat ran in or wrote to, exactly as it stands: commits, the checked-out branch, uncommitted changes, and new files that git does not ignore. This goes straight between the two machines over ssh, without a hosting service and without a commit on your branch. A linked work tree is created on the destination from its main repository.
+- Files the chat wrote outside any git work tree, under the home folder.
+- Everything in `shared_paths`.
+
+What stays behind: files git ignores (environment files with secrets, build output, downloaded data), untracked files over 50 MB, anything outside the home folder, and anything in a hidden folder at the top of the home folder other than `shared_paths`. The chat is told this in its first message after a move.
+
+A move never overwrites work it does not know about. It stops, and names the folder, when a destination work tree holds changes that are neither its last commit nor the state the last move left there, when the branch has commits there that the arriving copy lacks, or when another work tree there has the branch checked out. For loose files and `shared_paths` the newer copy wins, nothing is deleted, and a link on the destination is left as it is.
+
+On the other machine the chat runs inside a `tmux` session, so it survives a lost connection. It runs through `claude-task` there too: that machine's own account choice, budget, `delegate`, `handoff` and automatic account moves apply. A chat that has been pushed cannot be resumed here until it is pulled; if you use the cmux launcher entry below, a restored terminal of a pushed chat reopens it on the other machine.
+
+A pushed chat works for as long as it has something to do: its current turn, a `/loop`, or a background job. It does not start new turns by itself, and it waits like any chat at a permission prompt. Background commands of the chat are stopped by a move, as with a move between accounts, and the destination's first reply rereads the whole conversation.
 
 ## Chats restored by cmux
 
