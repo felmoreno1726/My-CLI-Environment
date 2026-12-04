@@ -1,5 +1,9 @@
 # Command line environment for general development
 
+### Claude Code
+
+[Install `claude-task`](claude-task/README.md) to choose a Claude account for a task or resume a saved chat across local accounts on macOS, Linux, or WSL.
+
 ### profile
 An all purpose setup for bash to use across my machines.  
 

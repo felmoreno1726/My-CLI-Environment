@@ -1,0 +1,13 @@
+{
+  "accounts": {
+    "personal": {"workspace": "replace-with-organizationUuid", "name": "Personal Max"},
+    "team": {"workspace": "replace-with-organizationUuid", "name": "Team"},
+    "work-max": {"workspace": "replace-with-organizationUuid", "name": "Work Max"}
+  },
+  "personal_account": "personal",
+  "publishing_account": "team",
+  "publishing_reserve_percent": 10,
+  "preferred_usage_ceiling_percent": 90,
+  "work_quota_model": "Fable",
+  "antigravity_takes_work": false
+}
